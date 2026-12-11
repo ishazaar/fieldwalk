@@ -1,0 +1,231 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Friend Tracker</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@500;700;800&display=swap" rel="stylesheet">
+<style>
+:root{--ink:#17322b;--paper:#f7faf8;--me:#1d6fd8;--line:#d5e2dc;--muted:#5d7069;--warn:#b3261e}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0;font-family:Manrope,system-ui,sans-serif;color:var(--ink);background:var(--paper)}
+#map{position:fixed;inset:0}
+.screen{position:fixed;inset:0;z-index:1000;display:grid;place-items:center;background:var(--paper);padding:24px}
+.screen form{width:100%;max-width:340px;display:grid;gap:12px}
+h1{font-size:2rem;font-weight:800;margin:0;line-height:1.1}
+input,button{font:inherit;padding:13px;border-radius:12px;border:1.5px solid var(--line);background:#fff;color:var(--ink)}
+button{background:var(--ink);color:#fff;border:0;font-weight:700;cursor:pointer}
+button.ghost{background:transparent;color:var(--ink);border:1.5px solid var(--line)}
+button.small{padding:7px 11px;font-size:.85rem}
+:focus-visible{outline:3px solid var(--me);outline-offset:2px}
+.err{color:var(--warn);min-height:1.2em;font-size:.9rem}
+#sheet{position:fixed;left:0;right:0;bottom:0;z-index:900;background:#fff;border-radius:18px 18px 0 0;
+ box-shadow:0 -4px 20px rgba(23,50,43,.15);padding:14px 16px calc(14px + env(safe-area-inset-bottom));max-height:45vh;overflow:auto}
+.bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.bar strong{flex:1}
+.add{display:flex;gap:8px;margin:10px 0}.add input{flex:1;padding:9px}
+.row{display:flex;align-items:center;gap:12px;padding:10px 0;border-top:1px solid var(--line)}
+.row.tap{cursor:pointer}
+.dot{width:14px;height:14px;border-radius:50%;flex:none;border:2px solid #fff;box-shadow:0 0 0 1px var(--ink)}
+.row b{flex:1}
+.spd{font-weight:800;font-size:1.15rem;text-align:right}
+.sub{font-size:.8rem;color:var(--muted);font-weight:500}
+h2{font-size:.95rem;margin:14px 0 2px}
+.lbl{font:700 12px Manrope,sans-serif}
+</style>
+</head>
+<body>
+<div id="map"></div>
+
+<div class="screen" id="auth">
+  <form id="authForm">
+    <h1>Know your friends are on their way.</h1>
+    <input id="u" placeholder="Username" autocomplete="username" required>
+    <input id="p" type="password" placeholder="Password" autocomplete="current-password" required>
+    <button id="loginBtn">Log in</button>
+    <button type="button" class="ghost" id="regBtn">Create account</button>
+    <div class="err" id="authErr"></div>
+  </form>
+</div>
+
+<div id="sheet" hidden>
+  <div class="bar">
+    <strong id="meName"></strong>
+    <button class="small ghost" id="pauseBtn">Pause sharing</button>
+    <button class="small" id="centerBtn">Center on me</button>
+  </div>
+  <div class="sub" id="status">Waiting for GPS…</div>
+  <div class="add"><input id="addName" placeholder="Add friend by username"><button class="small" id="addBtn">Send request</button></div>
+  <div class="err" id="addErr"></div>
+  <div id="requests"></div>
+  <h2>Friends</h2>
+  <div id="list"></div>
+  <button class="small ghost" id="logoutBtn" style="margin-top:12px">Log out</button>
+</div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+let token = localStorage.getItem('ft-token'), socket, me, myPos = null, last = null, watchId = null, paused = false, firstFix = true, battery = null;
+const friends = {}, markers = {};
+let lastSend = 0, reqKey = '';
+
+const map = L.map('map', {zoomControl:false}).setView([12.9716, 77.5946], 14);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom:19, attribution:'&copy; OpenStreetMap contributors'}).addTo(map);
+
+async function api(path, opts = {}) {
+  const r = await fetch(path, {...opts, headers:{'Content-Type':'application/json', Authorization:'Bearer ' + token}});
+  const j = await r.json().catch(() => ({}));
+  if (r.status === 401 && token) logout();
+  if (!r.ok) throw new Error(j.error || 'Something went wrong');
+  return j;
+}
+
+// ---------- Auth ----------
+async function doAuth(kind) {
+  $('authErr').textContent = '';
+  try {
+    const j = await api('/api/' + kind, {method:'POST', body:JSON.stringify({username:$('u').value.trim(), password:$('p').value})});
+    token = j.token; localStorage.setItem('ft-token', token); start();
+  } catch (e) { $('authErr').textContent = e.message; }
+}
+$('authForm').onsubmit = e => { e.preventDefault(); doAuth('login'); };
+$('regBtn').onclick = () => $('authForm').reportValidity() && doAuth('register');
+function logout(){ localStorage.removeItem('ft-token'); location.reload(); }
+$('logoutBtn').onclick = logout;
+
+// ---------- Main ----------
+async function start() {
+  $('auth').hidden = true; $('sheet').hidden = false;
+  await loadFriends();
+  $('meName').textContent = 'Hi, ' + me.username;
+  // Poll friends every 3 s; send a heartbeat if we haven't moved for 15 s
+  setInterval(() => {
+    loadFriends().catch(() => $('status').textContent = 'Connection problem, retrying…');
+    if (myPos && Date.now() - lastSend > 15000) sendLoc(true);
+  }, 3000);
+  if (navigator.getBattery) navigator.getBattery().then(b => { battery = b.level; b.onlevelchange = () => battery = b.level; });
+  startGps();
+}
+
+async function loadFriends() {
+  const j = await api('/api/friends');
+  me = j.me;
+  for (const k in friends) delete friends[k];
+  j.friends.forEach(f => friends[f.id] = f);
+  const key = JSON.stringify([j.incoming, j.outgoing]);
+  if (key !== reqKey) { reqKey = key;
+  const req = $('requests'); req.innerHTML = '';
+  if (j.incoming.length || j.outgoing.length) req.innerHTML = '<h2>Requests</h2>';
+  j.incoming.forEach(u => {
+    const row = document.createElement('div'); row.className = 'row';
+    row.innerHTML = `<b>${esc(u.username)}<div class="sub">wants to share locations</div></b>`;
+    const ok = document.createElement('button'); ok.className = 'small'; ok.textContent = 'Accept';
+    ok.onclick = async () => { await api('/api/friends/accept', {method:'POST', body:JSON.stringify({id:u.id})}); loadFriends(); };
+    const no = document.createElement('button'); no.className = 'small ghost'; no.textContent = 'Decline';
+    no.onclick = async () => { await api('/api/friends/' + u.id, {method:'DELETE'}); loadFriends(); };
+    row.append(ok, no); req.append(row);
+  });
+  j.outgoing.forEach(u => {
+    const row = document.createElement('div'); row.className = 'row';
+    row.innerHTML = `<b>${esc(u.username)}<div class="sub">request sent, waiting</div></b>`;
+    req.append(row);
+  });
+  }
+  render();
+}
+
+$('addBtn').onclick = async () => {
+  $('addErr').textContent = '';
+  try { await api('/api/friends/request', {method:'POST', body:JSON.stringify({username:$('addName').value.trim()})}); $('addName').value=''; loadFriends(); }
+  catch (e) { $('addErr').textContent = e.message; }
+};
+
+// ---------- GPS ----------
+function dist(a, b) {
+  const R = 6371000, r = Math.PI/180, dLat = (b.lat-a.lat)*r, dLng = (b.lng-a.lng)*r;
+  const h = Math.sin(dLat/2)**2 + Math.cos(a.lat*r)*Math.cos(b.lat*r)*Math.sin(dLng/2)**2;
+  return 2*R*Math.asin(Math.sqrt(h));
+}
+
+function startGps() {
+  if (!navigator.geolocation) return $('status').textContent = 'This browser cannot read location.';
+  watchId = navigator.geolocation.watchPosition(onPos,
+    e => $('status').textContent = e.code === 1 ? 'Location permission denied. Allow it in browser settings.' : 'GPS error: ' + e.message,
+    {enableHighAccuracy:true, maximumAge:0, timeout:20000});
+}
+
+function sendLoc(force) {
+  if (paused || (!force && Date.now() - lastSend < 2000)) return;
+  lastSend = Date.now();
+  api('/api/location', {method:'POST', body:JSON.stringify({...myPos, battery})}).catch(() => {});
+}
+
+function onPos(p) {
+  const c = p.coords, pt = {lat:c.latitude, lng:c.longitude};
+  let speed = c.speed;
+  if ((speed == null || isNaN(speed)) && last) {
+    const dt = (p.timestamp - last.t)/1000, d = dist(last, pt);
+    speed = dt > 0 && d > c.accuracy*0.5 ? d/dt : 0;
+  }
+  last = {...pt, t:p.timestamp}; myPos = {...pt, acc:Math.round(c.accuracy), speed:Math.max(0, speed||0)};
+  sendLoc();
+  if (firstFix) { map.setView(pt, 17); firstFix = false; }
+  $('status').textContent = `Sharing · GPS accuracy ±${myPos.acc} m`;
+  render();
+}
+
+$('pauseBtn').onclick = () => {
+  paused = !paused;
+  if (paused) { navigator.geolocation.clearWatch(watchId); api('/api/pause', {method:'POST'}); $('status').textContent = 'Paused. Friends can’t see you.'; }
+  else startGps();
+  $('pauseBtn').textContent = paused ? 'Resume sharing' : 'Pause sharing';
+};
+$('centerBtn').onclick = () => myPos && map.setView(myPos, 17);
+
+// ---------- Render ----------
+const colorFor = id => id === 'me' ? '#1d6fd8' : `hsl(${(id*67)%360} 65% 40%)`;
+
+function drawMarker(id, name, l) {
+  const ll = [l.lat, l.lng], col = colorFor(id);
+  if (!markers[id]) markers[id] = {
+    circle: L.circle(ll, {radius:l.acc, color:col, weight:1, fillOpacity:.12}).addTo(map),
+    dot: L.circleMarker(ll, {radius:8, color:'#fff', weight:3, fillColor:col, fillOpacity:1}).addTo(map)
+  };
+  markers[id].circle.setLatLng(ll).setRadius(l.acc);
+  markers[id].dot.setLatLng(ll).bindTooltip(`<span class="lbl">${esc(name)} · ${(l.speed*3.6).toFixed(1)} km/h</span>`, {permanent:true, direction:'top', offset:[0,-8]});
+}
+
+function render() {
+  for (const id in markers) if ((id === 'me' && (!myPos || paused)) || (id !== 'me' && !friends[id]?.loc)) {
+    markers[id].circle.remove(); markers[id].dot.remove(); delete markers[id];
+  }
+  if (myPos && !paused) drawMarker('me', 'You', myPos);
+  const list = $('list'); list.innerHTML = '';
+  const ids = Object.keys(friends);
+  if (!ids.length) list.innerHTML = '<div class="sub">Add a friend by username to see them here.</div>';
+  for (const id of ids) {
+    const f = friends[id], l = f.loc, row = document.createElement('div');
+    row.className = 'row' + (l ? ' tap' : '');
+    let sub = 'Not sharing right now', spd = '';
+    if (l) {
+      drawMarker(id, f.username, l);
+      const ago = Math.round((Date.now() - l.t)/1000);
+      sub = `±${Math.round(l.acc)} m · ${ago < 60 ? ago + 's' : Math.round(ago/60) + ' min'} ago`;
+      if (myPos) sub += ` · ${(dist(myPos, l)/1000).toFixed(2)} km away`;
+      if (l.battery != null) sub += ` · 🔋${Math.round(l.battery*100)}%`;
+      spd = `${(l.speed*3.6).toFixed(1)}<span class="sub"> km/h</span>`;
+      row.onclick = () => map.setView([l.lat, l.lng], 17);
+    }
+    row.innerHTML = `<span class="dot" style="background:${colorFor(+id)}"></span><b>${esc(f.username)}<div class="sub">${sub}</div></b><span class="spd">${spd}</span>`;
+    list.append(row);
+  }
+}
+setInterval(render, 5000);
+
+if (token) start().catch(logout);
+</script>
+</body>
+</html>
