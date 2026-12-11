@@ -1,5 +1,6 @@
-// Serverless backend for Vercel: Express + Neon Postgres. Clients poll instead of using WebSockets.
+// Friend Tracker backend for Vercel: Express + Neon Postgres. Clients poll instead of using WebSockets.
 const express = require('express');
+const path = require('path');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const { neon } = require('@neondatabase/serverless');
@@ -18,7 +19,7 @@ const init = () => ready ||= (async () => {
 
 const app = express();
 app.use(express.json());
-app.use(async (req, res, next) => {
+app.use('/api', async (req, res, next) => {
   if (!SECRET) return res.status(500).json({ error: 'Server missing JWT_SECRET' });
   try { await init(); next(); } catch (e) { console.error(e); res.status(500).json({ error: 'Database not connected' }); }
 });
@@ -105,4 +106,6 @@ app.delete('/api/friends/:id', auth, wrap(async (req, res) => {
   res.json({ ok: true });
 }));
 
-module.exports = app;
+// Serve the app's page
+app.get('/', (req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
+
